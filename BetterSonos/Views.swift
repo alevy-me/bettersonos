@@ -29,9 +29,13 @@ struct GroupedRoomsListView: View {
     let config: NetworkConfig
     @State private var showingJoinDialog = false
     @State private var joinSourceRoom = ""
+    @State private var loggedListHeight: CGFloat = -1
+
     var body: some View {
-        ScrollView {
-            LazyVStack(spacing: 16) {
+        // No scroll view of its own: the main screen's scroll view scrolls the rooms. A vertical scroll view
+        // nested in another, each with a lazy stack, is the suspected source of the layout loop that froze
+        // the app when a presets panel re-opened. A plain stack lays its few rows out exactly.
+        VStack(spacing: 16) {
                 ForEach(viewModel.groups) { group in
                     SonosGroupView(
                         group: group,
@@ -45,8 +49,17 @@ struct GroupedRoomsListView: View {
                     )
                 }
             }
-            .padding(.horizontal, 0)
             .padding(.vertical, 8)
+            // For the trace: the list's height whenever it changes. Steady after an expand means the list
+            // settled; repeated changes mean it's oscillating.
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height.rounded()
+            } action: { height in
+                if height != loggedListHeight {
+                    trace.notice("rooms: list height \(Int(height)) \(config.displayName, privacy: .public)")
+                    loggedListHeight = height
+                }
+            }
             .confirmationDialog(
                 "Join “\(joinSourceRoom)” to…",
                 isPresented: $showingJoinDialog,
@@ -60,7 +73,6 @@ struct GroupedRoomsListView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             }
-        }
     }
 }
 
@@ -145,7 +157,13 @@ struct StationPresetAccordion: View {
     let stationDisplay: String
     let onExpansionChanged: ((Bool) -> Void)?
 
-    @State private var currentPage: Int
+    /// The page scrolled to. Optional because that's what scrollPosition(id:) binds to; it's briefly nil
+    /// during some scroll and layout transitions.
+    @State private var currentPage: Int?
+    /// The page the dots show: the last known page, so a momentary nil doesn't flick them to the first dot.
+    @State private var displayedPage: Int
+    /// For the trace: the panel's last laid-out height, so only real changes are logged.
+    @State private var loggedPanelHeight: CGFloat = -1
     private let pages: [[[Station]]]
 
     init(
@@ -165,7 +183,9 @@ struct StationPresetAccordion: View {
         let pages = Self.paginate(stations)
         self.pages = pages
         // Only the first seed is used for the view's lifetime; later selection changes are handled by onChange below.
-        _currentPage = State(initialValue: Self.pageIndex(of: selectedStation, in: pages) ?? 0)
+        let initialPage = Self.pageIndex(of: selectedStation, in: pages) ?? 0
+        _currentPage = State(initialValue: initialPage)
+        _displayedPage = State(initialValue: initialPage)
     }
 
     /// Pages of 2 rows by 3 buttons.
@@ -176,6 +196,39 @@ struct StationPresetAccordion: View {
                 Array(slice[rowStart..<min(rowStart + Constants.stationsPerRow, slice.count)])
             }
         }
+    }
+
+    private static let tileHeight: CGFloat = 48
+
+    /// 85% of Footnote's 13 pt, still scaling with the user's text size.
+    @ScaledMetric(relativeTo: .footnote) private var tileFontSize: CGFloat = 11
+    private static let tileSpacing: CGFloat = 8
+
+    /// A preset: a rounded tile a third of the page wide (three flexible columns, so nothing measures its
+    /// container), with up to two lines of name. Every tile is semibold; color alone marks the playing station.
+    private func tile(for station: Station) -> some View {
+        let selected = station == selectedStation
+        return Button {
+            Self.logger.debug("Selected station: \(station.name) | type: \(station.type.rawValue)")
+            onSelect(station)
+        } label: {
+            Text(station.name)
+                .font(.system(size: tileFontSize, weight: .semibold))
+                .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .padding(.horizontal, 6)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(selected ? Color.accentColor.opacity(0.18) : Color(.secondarySystemFill))
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity)
+        .frame(height: Self.tileHeight)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private static func pageIndex(of station: Station?, in pages: [[[Station]]]) -> Int? {
@@ -200,6 +253,7 @@ struct StationPresetAccordion: View {
             }
             .contentShape(Rectangle())
             .onTapGesture {
+                trace.notice("presets: tap \(isExpanded ? "collapse" : "expand", privacy: .public), \(pages.joined().joined().count) stations on \(pages.count) pages")
                 withAnimation {
                     isExpanded.toggle()
                     onExpansionChanged?(isExpanded)
@@ -207,54 +261,49 @@ struct StationPresetAccordion: View {
             }
             if isExpanded {
                 VStack(spacing: 8) {
-                    TabView(selection: $currentPage) {
-                        ForEach(pages.indices, id: \.self) { index in
-                            let page = pages[index]
-                            VStack(spacing: 8) {
-                                ForEach(page, id: \.self) { row in
-                                    HStack(spacing: 8) {
-                                        ForEach(row, id: \.self) { station in
-                                            Button(action: {
-                                                Self.logger.debug("Selected station: \(station.name) | type: \(station.type.rawValue)")
-                                                onSelect(station)
-                                            }) {
-                                                Text(station.name)
-                                                    .font(.caption)
-                                                    .multilineTextAlignment(.center)
-                                                    .lineLimit(2)
-                                                    .frame(height: 48)
-                                                    // A third of the page, so a short last row keeps narrow buttons.
-                                                    .containerRelativeFrame(.horizontal, count: 3, spacing: 8)
-                                                    .background(
-                                                        Capsule().fill(
-                                                            station == selectedStation
-                                                            ? Color.blue.opacity(0.25)
-                                                            : Color.gray.opacity(0.1)
-                                                        )
-                                                    )
+                    // A paging scroll view, laid out entirely by SwiftUI (a page-style TabView hands its pages
+                    // to UIKit), snapping one page-width at a time.
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 0) {
+                            ForEach(pages.indices, id: \.self) { index in
+                                VStack(spacing: Self.tileSpacing) {
+                                    ForEach(Array(pages[index].enumerated()), id: \.offset) { _, row in
+                                        HStack(spacing: Self.tileSpacing) {
+                                            ForEach(row, id: \.self) { station in
+                                                tile(for: station)
                                             }
-                                            .buttonStyle(.plain)
+                                            // A short last row keeps three columns, so its tiles stay a third wide.
+                                            ForEach(0..<(Constants.stationsPerRow - row.count), id: \.self) { _ in
+                                                Color.clear.frame(maxWidth: .infinity, maxHeight: Self.tileHeight)
+                                            }
                                         }
                                     }
                                 }
+                                // Every page is the same height, top-aligned, so a one-row page doesn't re-center.
+                                .frame(maxHeight: .infinity, alignment: .top)
+                                // Each page is exactly the scroll view's width, so paging snaps a page at a time.
+                                .containerRelativeFrame(.horizontal)
+                                .id(index)
                             }
-                            .tag(index)
                         }
+                        .scrollTargetLayout()
                     }
-                    .tabViewStyle(.page(indexDisplayMode: .never))
-                    .frame(height: 112)
+                    .scrollTargetBehavior(.paging)
+                    .scrollIndicators(.hidden)
+                    .scrollPosition(id: $currentPage)
+                    .frame(height: Self.tileHeight * 2 + Self.tileSpacing)
 
-                    HStack(spacing: 6) {
-                        ForEach(pages.indices, id: \.self) { i in
-                            Circle()
-                                .fill(i == currentPage ? Color.primary : Color.secondary.opacity(0.3))
-                                .frame(width: 6, height: 6)
+                    if pages.count > 1 {
+                        HStack(spacing: 5) {
+                            ForEach(pages.indices, id: \.self) { i in
+                                Circle()
+                                    .fill(i == displayedPage ? Color.accentColor : Color.secondary.opacity(0.3))
+                                    .frame(width: 5, height: 5)
+                            }
                         }
                     }
                 }
-                .padding(8)
-                .background(Color.gray.opacity(0.1))
-                .cornerRadius(8)
+                .padding(.vertical, 4)
             }
         }
         .onChange(of: selectedStation) { _, newValue in
@@ -262,11 +311,29 @@ struct StationPresetAccordion: View {
                 currentPage = index
             }
         }
+        .onChange(of: currentPage) { old, new in
+            trace.notice("presets: page \(old.map(String.init) ?? "-", privacy: .public) -> \(new.map(String.init) ?? "-", privacy: .public)")
+            if let new { displayedPage = new }
+        }
+        .onChange(of: isExpanded) { old, new in
+            trace.notice("presets: expanded state \(old) -> \(new)")
+        }
+        // For the trace: the station line plus panel height whenever it changes. A height that keeps
+        // changing after an expand or collapse means layout isn't settling.
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.height.rounded()
+        } action: { height in
+            if height != loggedPanelHeight {
+                trace.notice("presets: block height \(Int(height)) (expanded \(isExpanded))")
+                loggedPanelHeight = height
+            }
+        }
         .onChange(of: pages.count) { _, count in
-            // Keep the TabView selection pointing at a page that exists.
-            if currentPage >= count {
+            // Keep the scroll position pointing at a page that exists.
+            if (currentPage ?? 0) >= count {
                 currentPage = max(0, count - 1)
             }
+            if displayedPage >= count { displayedPage = max(0, count - 1) }
         }
     }
 }

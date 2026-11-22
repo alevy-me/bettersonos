@@ -147,7 +147,9 @@ struct BetterSonosView: View {
 
     private var networkList: some View {
         ScrollView {
-            LazyVStack(spacing: 24) {
+            // A plain stack: a few networks, laid out exactly (a lazy stack estimates row heights, and the
+            // room lists inside change height when presets open).
+            VStack(spacing: 24) {
                 ForEach(enabledConfigs) { config in
                     if discovery.isAvailable(config) {
                         NetworkAccordionView(

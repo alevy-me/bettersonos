@@ -24,6 +24,9 @@ import os.log
 import BetterSonosCore
 
 private let log = Logger(subsystem: Bundle.main.bundleIdentifier!, category: "SonosViewModel")
+/// Notice level, so iOS keeps it: what the app was doing when something stalls (refreshes, polling
+/// restarts, the event stream, station rebuilds). Pull with `log collect` on a Mac.
+let trace = Logger(subsystem: Bundle.main.bundleIdentifier!, category: "Trace")
 
 // MARK: - ViewModel
 
@@ -51,7 +54,7 @@ final class SonosViewModel: ObservableObject {
     private let fallbackBackend: any SonosBackend
     /// What triggered a refresh. Only scheduled polls count toward unavailable: refreshes after
     /// actions come in bursts and would trip it in seconds.
-    enum RefreshKind { case scheduled, action }
+    enum RefreshKind: String { case scheduled, action }
 
     /// Consecutive scheduled polls where no local speaker answered. Any success, including an
     /// accepted command, resets it.
@@ -119,7 +122,7 @@ final class SonosViewModel: ObservableObject {
         observeConfig()
         observeAppLifecycle()
         if !isLocal { startListeningForEvents() }
-        startPolling()
+        startPolling(reason: "launch")
 
         Task { [weak self] in
             await self?.refresh()
@@ -233,6 +236,9 @@ final class SonosViewModel: ObservableObject {
         let generation = refreshGeneration
 
         let backend = self.backend
+        let started = Date()
+        let traceName = currentConfig?.displayName ?? "?"
+        trace.notice("refresh \(generation) \(kind.rawValue, privacy: .public) start \(traceName, privacy: .public)")
         log.debug("Refreshing \(self.baseURL, privacy: .public)")
         // Zones drive the UI; favorites are independent, so a favorites failure never blocks zone state.
         // Reading the speakers directly also reports every address their layout lists, for saving.
@@ -252,6 +258,7 @@ final class SonosViewModel: ObservableObject {
 
         switch zones {
         case .success(let snapshot):
+            trace.notice("refresh \(generation) ok \(Int(Date().timeIntervalSince(started) * 1000))ms \(snapshot.zones.count) groups\(Self.pathNote(backend), privacy: .public) \(traceName, privacy: .public)")
             if generation > appliedRefreshGeneration {
                 appliedRefreshGeneration = generation
                 // A speaker that didn't answer keeps its last reported values rather than defaults.
@@ -263,8 +270,10 @@ final class SonosViewModel: ObservableObject {
             refreshError = nil
         case .failure(let error) where DirectBackend.isCancellation(error):
             // Cancelled (polling paused, the app moved on): neither a success nor a failure.
+            trace.notice("refresh \(generation) cancelled \(Int(Date().timeIntervalSince(started) * 1000))ms \(traceName, privacy: .public)")
             log.debug("Refresh cancelled")
         case .failure(let error):
+            trace.notice("refresh \(generation) FAIL \(Int(Date().timeIntervalSince(started) * 1000))ms \(DirectBackend.describe(error), privacy: .public) \(traceName, privacy: .public)")
             log.error("Error refreshing Sonos state: \(error.localizedDescription, privacy: .public)")
             // Report what the speakers report. On a local network, a failed refresh changes nothing until
             // the silence is confirmed: three failed scheduled polls in a row. Refreshes after actions
@@ -332,10 +341,13 @@ final class SonosViewModel: ObservableObject {
             log.error("No NetworkConfig for id \(self.configID.uuidString, privacy: .public)")
             return
         }
+        if stationRebuildTask != nil { trace.notice("stations: rebuild \(self.stationRebuildGeneration) superseded") }
         stationRebuildTask?.cancel()
         stationRebuildGeneration += 1
         let generation = stationRebuildGeneration
         lastStationBuildStart = Date()
+        let buildStarted = Date()
+        trace.notice("stations: rebuild \(generation) start \(config.displayName, privacy: .public)")
 
         let inputs = StationListInputs(
             config: config,
@@ -347,6 +359,7 @@ final class SonosViewModel: ObservableObject {
             let result = await StationListBuilder.build(inputs)
             guard !Task.isCancelled, let self, generation == self.stationRebuildGeneration else { return }
             self.stationRebuildTask = nil
+            trace.notice("stations: rebuild \(generation) done \(Int(Date().timeIntervalSince(buildStarted) * 1000))ms, \(result.stations.count) stations\(result.incomplete ? " (incomplete)" : "", privacy: .public)\(self.remoteStations == result.stations ? " unchanged" : " changed", privacy: .public)")
             self.hasBuiltStations = true
             self.stationsIncomplete = result.incomplete
             if self.remoteStations != result.stations { self.remoteStations = result.stations }
@@ -515,6 +528,7 @@ final class SonosViewModel: ObservableObject {
     }
 
     func setAccordionState(for room: String, expanded: Bool) {
+        trace.notice("presets: save expanded \(expanded) for \(room, privacy: .public)")
         accordionState[room] = expanded
         persistAccordionState(for: room, expanded: expanded)
     }
@@ -629,10 +643,11 @@ final class SonosViewModel: ObservableObject {
 
     private func sseDidConnect() {
         log.info("[SSE] Connected.")
+        trace.notice("events: connected (was \(self.sseConnected ? "connected" : "not connected", privacy: .public)) \(self.currentConfig?.displayName ?? "?", privacy: .public)")
         retryAttempts = 0
         if !sseConnected {
             sseConnected = true
-            if usesDirectControl { startPolling() } // relax to the backstop interval
+            if usesDirectControl { startPolling(reason: "events connected") } // relax to the backstop interval
         }
         if sseError != nil {
             sseError = nil
@@ -650,9 +665,10 @@ final class SonosViewModel: ObservableObject {
     }
 
     private func sseDidEnd(established: Bool, error: Error?) {
+        trace.notice("events: ended (established \(established), \(error.map { DirectBackend.describe($0) } ?? "closed by server", privacy: .public)) \(self.currentConfig?.displayName ?? "?", privacy: .public)")
         if sseConnected {
             sseConnected = false
-            if usesDirectControl { startPolling() } // no change signal now: poll at the fast pace
+            if usesDirectControl { startPolling(reason: "events ended") } // no change signal now: poll at the fast pace
         }
         let delay: TimeInterval
         let isIdleTimeout = (error as? URLError)?.code == .timedOut
@@ -700,7 +716,15 @@ final class SonosViewModel: ObservableObject {
         return Constants.pollInterval
     }
 
-    private func startPolling() {
+    /// For the trace: which way a merged network reached its speakers.
+    private static func pathNote(_ backend: any SonosBackend) -> String {
+        if backend is DirectBackend { return " [direct]" }
+        guard let hybrid = backend as? HybridBackend else { return "" }
+        return hybrid.currentPath.map { " [hybrid: \($0.rawValue)]" } ?? " [hybrid]"
+    }
+
+    private func startPolling(reason: String) {
+        trace.notice("polling: restart (\(reason, privacy: .public)), every \(Int(self.pollInterval))s\(self.pollTask != nil ? ", replacing a running loop" : "", privacy: .public) \(self.currentConfig?.displayName ?? "?", privacy: .public)")
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -727,7 +751,7 @@ final class SonosViewModel: ObservableObject {
                 guard let self else { return }
                 self.retryAttempts = 0
                 if !self.isLocal { self.startListeningForEvents() }
-                self.startPolling()
+                self.startPolling(reason: "foreground")
                 Task { [weak self] in await self?.refresh() }
             }
             .store(in: &cancellables)

@@ -27,6 +27,10 @@ public final class NetworkConfigStore: ObservableObject {
     private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "BetterSonosCore", category: "NetworkConfigStore")
     @Published public var configs: [NetworkConfig] = []
 
+    /// Where the most recent change to `configs` came from (cached copy, iCloud merge, local edit),
+    /// set just before the change is published. For diagnostics.
+    public private(set) var lastChangeSource = "initial"
+
     /// When true, this store never writes to iCloud. The watch uses this so a stale copy can never
     /// overwrite configs edited on the phone. Local UserDefaults caching still happens.
     public let isCloudReadOnly: Bool
@@ -70,6 +74,7 @@ public final class NetworkConfigStore: ObservableObject {
                 let decodedFromiCloud = try JSONDecoder().decode([NetworkConfig].self, from: iCloudData)
                     
                 NetworkConfigStore.logger.info("Loaded configurations from iCloud.")
+                lastChangeSource = "launch: iCloud copy"
                 self.configs = decodedFromiCloud
                 // Also update UserDefaults to keep it as a local cache of the iCloud version.
                 UserDefaults.standard.set(iCloudData, forKey: Self.key)
@@ -86,6 +91,7 @@ public final class NetworkConfigStore: ObservableObject {
         if let localData = UserDefaults.standard.data(forKey: Self.key) {
             do {
                 let decodedFromLocal = try JSONDecoder().decode([NetworkConfig].self, from: localData)
+                lastChangeSource = "launch: cached copy"
                 self.configs = decodedFromLocal
                     
                 NetworkConfigStore.logger.info("Loaded configurations from UserDefaults. Will attempt to sync to iCloud if empty there.")
@@ -141,6 +147,7 @@ public final class NetworkConfigStore: ObservableObject {
                     // 2. Configs created on another device, in the cloud's order.
                     mergedConfigs.append(contentsOf: cloudConfigs.filter { cloudConfigMap.removeValue(forKey: $0.id) != nil })
 
+                    self.lastChangeSource = "iCloud merge (cloud has \(cloudConfigs.count))"
                     self.configs = mergedConfigs
 
                     if localWon {
@@ -167,12 +174,14 @@ public final class NetworkConfigStore: ObservableObject {
             do {
                 let decodedConfigs = try JSONDecoder().decode([NetworkConfig].self, from: localData)
                 DispatchQueue.main.async {
+                    self.lastChangeSource = "fallback: cached copy"
                     self.configs = decodedConfigs
 
                     NetworkConfigStore.logger.info("Loaded from UserDefaults as iCloud was empty or failed to decode. Local data preserved.")
                 }
             } catch {
                 DispatchQueue.main.async {
+                    self.lastChangeSource = "fallback: both unreadable"
                     self.configs = [] // Both iCloud and local are problematic
                     UserDefaults.standard.removeObject(forKey: Self.key) // Clear potentially corrupted local data
 
@@ -181,6 +190,7 @@ public final class NetworkConfigStore: ObservableObject {
             }
         } else {
             DispatchQueue.main.async {
+                self.lastChangeSource = "fallback: nothing stored"
                 self.configs = []
                 NetworkConfigStore.logger.info("No data in iCloud or UserDefaults. Starting with empty configurations.")
             }
@@ -211,6 +221,7 @@ public final class NetworkConfigStore: ObservableObject {
     }
     
     public func add(_ config: NetworkConfig) {
+        lastChangeSource = "local add"
         configs.append(config)
         save()
     }
@@ -223,6 +234,7 @@ public final class NetworkConfigStore: ObservableObject {
 
             var updatedConfigs = configs
             updatedConfigs[idx] = updatedConfig
+            lastChangeSource = "local update"
             configs = updatedConfigs // This is the key change that triggers the UI update
 
             save()
@@ -230,6 +242,7 @@ public final class NetworkConfigStore: ObservableObject {
     }
     
     public func remove(_ config: NetworkConfig) {
+        lastChangeSource = "local remove"
         configs.removeAll { $0.id == config.id }
         save()
     }

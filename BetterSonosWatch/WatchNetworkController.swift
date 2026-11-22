@@ -243,6 +243,13 @@ final class WatchNetworkController: ObservableObject {
 
     // MARK: - Refresh
 
+    /// For the log: which way a merged network reached its speakers.
+    private static func pathNote(_ backend: any SonosBackend) -> String {
+        if backend is DirectBackend { return " [direct]" }
+        guard let hybrid = backend as? HybridBackend else { return "" }
+        return hybrid.currentPath.map { " [hybrid: \($0.rawValue)]" } ?? " [hybrid]"
+    }
+
     /// Reports the layout as the speakers report it, and changes only when that report changes.
     func refresh(kind: RefreshKind = .action) async {
         let started = Date()
@@ -278,7 +285,7 @@ final class WatchNetworkController: ObservableObject {
 
         switch result {
         case .success(let zones):
-            WatchDiagnostics.record("\(kind.rawValue) ok \(zones.count) groups \(WatchDiagnostics.milliseconds(since: started))ms \(config.displayName)")
+            WatchDiagnostics.record("\(kind.rawValue) ok \(zones.count) groups \(WatchDiagnostics.milliseconds(since: started))ms \(config.displayName)\(Self.pathNote(backend))")
             noteContact()
             guard generation > appliedGeneration else { return }
             appliedGeneration = generation

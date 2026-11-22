@@ -56,15 +56,80 @@ final class WatchModel: ObservableObject {
             .store(in: &cancellables)
 
         // Push synced config changes (such as Disable Volume Control) into live controllers.
+        knownConfigs = store.configs
+        WatchDiagnostics.record("networks at launch (\(store.lastChangeSource)): \(Self.describe(store.configs))")
         store.$configs
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] configs in
                 guard let self else { return }
-                for config in configs {
-                    self.controllers[config.id]?.update(config: config)
-                }
+                self.networksChanged(to: configs)
             }
             .store(in: &cancellables)
+    }
+
+    /// The configs as of the last change, to tell what was removed and what replaced it.
+    private var knownConfigs: [NetworkConfig] = []
+    /// A removed network whose household another network now holds (merged on the phone): screens and
+    /// the saved last room follow it to that network.
+    private(set) var replacements: [UUID: UUID] = [:]
+    /// Bumped after every network-list change has been applied (replacements included), so screens
+    /// repair themselves from settled state.
+    @Published private(set) var networkRevision = 0
+
+    private func networksChanged(to configs: [NetworkConfig]) {
+        let ids = Set(configs.map(\.id))
+        let removed = knownConfigs.filter { !ids.contains($0.id) }
+        for gone in removed {
+            if let household = gone.householdID,
+               let heir = configs.first(where: { $0.householdID == household }) {
+                replacements[gone.id] = heir.id
+            }
+        }
+        WatchDiagnostics.record("networks changed (\(store.lastChangeSource)): \(Self.describe(configs))"
+            + (removed.isEmpty ? "" : "; removed \(removed.map { Self.short($0.id) + (replacements[$0.id].map { " -> " + Self.short($0) } ?? "") }.joined(separator: ", "))"))
+        knownConfigs = configs
+
+        for config in configs {
+            controllers[config.id]?.update(config: config)
+        }
+        // A network that was removed or disabled stops polling (it used to poll until the app quit).
+        let enabled = Set(configs.filter(\.enabled).map(\.id))
+        for (id, controller) in controllers where !enabled.contains(id) {
+            controller.stop()
+            controllers[id] = nil
+        }
+        networkRevision += 1
+    }
+
+    /// A screen's route with its network resolved: kept if the network exists, moved to the network that
+    /// took over its household, or nil when it has neither.
+    func resolve(_ route: Route) -> Route? {
+        func target(_ id: UUID) -> UUID? {
+            config(id: id) != nil ? id : replacement(for: id)
+        }
+        switch route {
+        case .network(let id): return target(id).map { .network($0) }
+        case .room(let id, let name): return target(id).map { .room(network: $0, name: name) }
+        case .presets(let id, let room): return target(id).map { .presets(network: $0, room: room) }
+        }
+    }
+
+    /// The network that now holds a removed network's household, if any, following chains of merges.
+    func replacement(for id: UUID) -> UUID? {
+        var current = id
+        var seen: Set<UUID> = []
+        while let next = replacements[current], seen.insert(current).inserted { current = next }
+        return current == id ? nil : current
+    }
+
+    nonisolated static func short(_ id: UUID) -> String { String(id.uuidString.prefix(8)) }
+
+    private static func describe(_ configs: [NetworkConfig]) -> String {
+        configs.isEmpty ? "none" : configs.map { config in
+            let kind = config.isLocal ? "local" : config.isHybrid ? "hybrid" : "server"
+            return "\(short(config.id)) \(config.displayName) (\(kind)\(config.enabled ? "" : ", disabled"))"
+        }.joined(separator: ", ")
     }
 
     /// Every enabled network. Local (direct) networks use the speaker addresses the phone found,

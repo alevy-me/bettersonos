@@ -29,7 +29,9 @@ enum WatchDiagnostics {
     private static let maxBytes = 256 * 1024
     private static let formatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
-        f.formatOptions = [.withTime, .withColonSeparatorInTime, .withFractionalSeconds]
+        // Local time with the date and UTC offset, so entries can be matched to what you remember.
+        f.timeZone = .current
+        f.formatOptions = [.withFullDate, .withTime, .withColonSeparatorInTime, .withFractionalSeconds, .withTimeZone]
         return f
     }()
     private static var fileURL: URL? {

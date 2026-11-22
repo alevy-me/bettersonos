@@ -24,6 +24,21 @@ enum Route: Hashable {
     case network(UUID)
     case room(network: UUID, name: String)
     case presets(network: UUID, room: String)
+
+    var networkID: UUID {
+        switch self {
+        case .network(let id), .room(let id, _), .presets(let id, _): return id
+        }
+    }
+
+    /// For the diagnostics log.
+    var logDescription: String {
+        switch self {
+        case .network(let id): return "network \(WatchModel.short(id))"
+        case .room(let id, let name): return "room \(name) @\(WatchModel.short(id))"
+        case .presets(let id, let room): return "presets \(room) @\(WatchModel.short(id))"
+        }
+    }
 }
 
 // MARK: - Root
@@ -35,6 +50,9 @@ struct RootView: View {
     @State private var didRestore = false
     @AppStorage("lastNetworkID") private var lastNetworkID = ""
     @AppStorage("lastRoomName") private var lastRoomName = ""
+    /// The last room's household, so the room can be found again after its network was merged into
+    /// another one on the phone (the network's ID changes, the household's doesn't).
+    @AppStorage("lastHouseholdID") private var lastHouseholdID = ""
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -62,6 +80,12 @@ struct RootView: View {
         .onAppear(perform: restoreLastRoom)
         // Configs can arrive from iCloud after launch.
         .onChange(of: model.enabledConfigs.map(\.id)) { _, _ in restoreLastRoom() }
+        // A network removed or merged on the phone: move screens to the network that took over its
+        // household, and drop screens whose network is gone, rather than leave a dead end up.
+        .onChange(of: model.networkRevision) { _, _ in repairPath() }
+        .onChange(of: path) { old, new in
+            WatchDiagnostics.record("screens: [\(old.map(\.logDescription).joined(separator: ", "))] -> [\(new.map(\.logDescription).joined(separator: ", "))]")
+        }
         // Coming back from the background counts as opening the app. A wrist-down only makes the
         // scene inactive, so a quick glance never moves you off the screen you were using.
         .onChange(of: scenePhase) { oldPhase, newPhase in
@@ -101,6 +125,26 @@ struct RootView: View {
         }
     }
 
+    private func repairPath() {
+        var repaired: [Route] = []
+        for route in path {
+            guard let resolved = model.resolve(route) else { break } // this screen and those above it go
+            repaired.append(resolved)
+        }
+        if repaired != path { path = repaired }
+        if let id = UUID(uuidString: lastNetworkID), model.config(id: id) == nil, let heir = model.replacement(for: id) {
+            lastNetworkID = heir.uuidString
+        }
+    }
+
+    /// Shown only if a screen's network vanished before repairPath ran; logged, since it shouldn't last.
+    private func missingNetwork(_ route: Route) -> some View {
+        Text("This network is no longer configured.")
+            .onAppear {
+                WatchDiagnostics.record("dead end shown: \(route.logDescription); networks: \(model.store.configs.map { WatchModel.short($0.id) }.joined(separator: ", "))")
+            }
+    }
+
     @ViewBuilder
     private func destination(for route: Route) -> some View {
         switch route {
@@ -108,19 +152,19 @@ struct RootView: View {
             if let config = model.config(id: id) {
                 RoomListView(config: config)
             } else {
-                Text("This network is no longer configured.")
+                missingNetwork(route)
             }
         case .room(let id, let name):
             if let config = model.config(id: id) {
                 RoomView(controller: model.controller(for: config), networkID: id, roomName: name)
             } else {
-                Text("This network is no longer configured.")
+                missingNetwork(route)
             }
         case .presets(let id, let room):
             if let config = model.config(id: id) {
                 PresetsView(controller: model.controller(for: config), settings: model.settings, roomName: room)
             } else {
-                Text("This network is no longer configured.")
+                missingNetwork(route)
             }
         }
     }
@@ -131,9 +175,12 @@ struct RootView: View {
         let configs = model.enabledConfigs
         guard !didRestore, !configs.isEmpty else { return }
         didRestore = true
-        if let id = UUID(uuidString: lastNetworkID),
-           let network = configs.first(where: { $0.id == id }),
-           !lastRoomName.isEmpty {
+        // The last network, or, if it was merged into another one on the phone, the network that now
+        // holds its household.
+        let lastNetwork = UUID(uuidString: lastNetworkID).flatMap { id in configs.first { $0.id == id } }
+            ?? (lastHouseholdID.isEmpty ? nil : configs.first { $0.householdID == lastHouseholdID })
+        if let network = lastNetwork, !lastRoomName.isEmpty {
+            lastNetworkID = network.id.uuidString
             path = routes(to: lastRoomName, in: network)
         }
         Task {
@@ -278,6 +325,7 @@ struct RoomView: View {
 
     @AppStorage("lastNetworkID") private var lastNetworkID = ""
     @AppStorage("lastRoomName") private var lastRoomName = ""
+    @AppStorage("lastHouseholdID") private var lastHouseholdID = ""
     @State private var controlsGroup = false
     @State private var crownValue: Double = 0
     /// Set by a real Crown turn, so the settle at the end of it can send the final value.
@@ -343,6 +391,7 @@ struct RoomView: View {
         .onAppear {
             lastNetworkID = networkID.uuidString
             lastRoomName = roomName
+            lastHouseholdID = controller.config.householdID ?? ""
             crownFocused = true
         }
         // The Crown's value follows the speaker. Only an actual turn sends a volume (see the Crown's

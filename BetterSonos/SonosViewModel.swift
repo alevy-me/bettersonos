@@ -69,8 +69,6 @@ final class SonosViewModel: ObservableObject {
     /// follows their answers (missed-poll counting). Read live, since a server network can gain its
     /// household while this view model is running.
     private var usesDirectControl: Bool { currentConfig?.usesDirectControl ?? isLocal }
-    /// The server's live event stream is connected. A hybrid network then polls only as a backstop.
-    private var sseConnected = false
     private let networkStore: NetworkConfigStore
     private let settingsStore: AppSettingsStore
     private var cancellables = Set<AnyCancellable>()
@@ -643,12 +641,8 @@ final class SonosViewModel: ObservableObject {
 
     private func sseDidConnect() {
         log.info("[SSE] Connected.")
-        trace.notice("events: connected (was \(self.sseConnected ? "connected" : "not connected", privacy: .public)) \(self.currentConfig?.displayName ?? "?", privacy: .public)")
+        trace.notice("events: connected \(self.currentConfig?.displayName ?? "?", privacy: .public)")
         retryAttempts = 0
-        if !sseConnected {
-            sseConnected = true
-            if usesDirectControl { startPolling(reason: "events connected") } // relax to the backstop interval
-        }
         if sseError != nil {
             sseError = nil
             updateStatus()
@@ -666,10 +660,6 @@ final class SonosViewModel: ObservableObject {
 
     private func sseDidEnd(established: Bool, error: Error?) {
         trace.notice("events: ended (established \(established), \(error.map { DirectBackend.describe($0) } ?? "closed by server", privacy: .public)) \(self.currentConfig?.displayName ?? "?", privacy: .public)")
-        if sseConnected {
-            sseConnected = false
-            if usesDirectControl { startPolling(reason: "events ended") } // no change signal now: poll at the fast pace
-        }
         let delay: TimeInterval
         let isIdleTimeout = (error as? URLError)?.code == .timedOut
         if established || isIdleTimeout {
@@ -707,12 +697,17 @@ final class SonosViewModel: ObservableObject {
 
     /// Polls independently of SSE, so a flapping stream can never starve the poll.
     /// Server networks get live updates over SSE and poll only as a backstop; local networks rely on polling.
-    /// Local: always the fast poll (no event stream). Hybrid: the slow backstop while the server's event
-    /// stream is connected (it signals changes; reads still go direct at home), the fast poll otherwise.
-    /// Server: the slow backstop.
+    /// How often to poll, by how the speakers are being reached; never by the event stream's state.
+    /// node-sonos-http-api sends nothing on /events (not even headers) until something changes, so a
+    /// quiet stream can't be told from a dead one.
+    /// - Local, or a merged network reaching the speakers directly (or not yet decided): the fast poll.
+    /// - Server, or a merged network on its server path: the slow backstop; the event stream's events
+    ///   trigger refreshes in between.
     private var pollInterval: TimeInterval {
         if isLocal { return Constants.localPollInterval }
-        if usesDirectControl { return sseConnected ? Constants.pollInterval : Constants.localPollInterval }
+        if let hybrid = backend as? HybridBackend {
+            return hybrid.currentPath == .server ? Constants.pollInterval : Constants.localPollInterval
+        }
         return Constants.pollInterval
     }
 
@@ -727,11 +722,17 @@ final class SonosViewModel: ObservableObject {
         trace.notice("polling: restart (\(reason, privacy: .public)), every \(Int(self.pollInterval))s\(self.pollTask != nil ? ", replacing a running loop" : "", privacy: .public) \(self.currentConfig?.displayName ?? "?", privacy: .public)")
         pollTask?.cancel()
         pollTask = Task { [weak self] in
+            // Wakes at the fast pace and polls once the current interval has passed, so a change of interval
+            // (a merged network switching between server and direct) takes effect within one tick, with no
+            // restart and nothing cancelled.
+            var lastPoll = Date()
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(self?.pollInterval ?? Constants.pollInterval))
+                try? await Task.sleep(for: .seconds(Constants.localPollInterval))
                 if Task.isCancelled { return }
                 guard let self else { return }
+                guard Date().timeIntervalSince(lastPoll) >= self.pollInterval - 0.5 else { continue }
                 await self.refresh(kind: .scheduled)
+                lastPoll = Date()
             }
         }
     }

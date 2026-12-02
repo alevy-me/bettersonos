@@ -80,6 +80,24 @@ final class SonosViewModel: ObservableObject {
 
     // Refresh ordering: a response is applied only if no newer refresh has already been applied.
     private var refreshGeneration = 0
+
+    /// A volume or mute the user set, shown in place of what refreshes report until a refresh that started
+    /// after the request completed comes back. Until then a read-back (a poll, an event, a refresh that was
+    /// already in flight) can only report the old value. `clearAfterGeneration` is `.max` while the request
+    /// is still pending or in flight.
+    private struct Protected<Value> {
+        var value: Value
+        var clearAfterGeneration: Int
+    }
+    private var protectedVolume: [String: Protected<Int>] = [:]
+    private var protectedMute: [String: Protected<Bool>] = [:]
+    /// Bumped on every tap, so a request that completes after a newer tap leaves the newer one alone.
+    private var volumeTaps: [String: Int] = [:]
+    private var muteTaps: [String: Int] = [:]
+    /// Volume taps waiting out the debounce, per room.
+    private var pendingVolumeSends: [String: Task<Void, Never>] = [:]
+    /// A run of volume taps is sent as one request this long after the last tap.
+    static let volumeDebounce: Duration = .milliseconds(300)
     private var appliedRefreshGeneration = 0
     private var lastZones: [Zone] = []
 
@@ -195,6 +213,10 @@ final class SonosViewModel: ObservableObject {
             }
         }
 
+        // What the user just set wins over a read-back until it's confirmed (see Protected).
+        for (room, protected) in protectedVolume where newVolume[room] != nil { newVolume[room] = protected.value }
+        for (room, protected) in protectedMute where newMuted[room] != nil { newMuted[room] = protected.value }
+
         let sortedGroups = newGroups.sorted { $0.coordinator.localizedCaseInsensitiveCompare($1.coordinator) == .orderedAscending }
         // Assign only on change, so unchanged polls do not re-render the whole network.
         if groups != sortedGroups { groups = sortedGroups }
@@ -259,6 +281,7 @@ final class SonosViewModel: ObservableObject {
             trace.notice("refresh \(generation) ok \(Int(Date().timeIntervalSince(started) * 1000))ms \(snapshot.zones.count) groups\(Self.pathNote(backend), privacy: .public) \(traceName, privacy: .public)")
             if generation > appliedRefreshGeneration {
                 appliedRefreshGeneration = generation
+                dropConfirmedProtections(by: generation)
                 // A speaker that didn't answer keeps its last reported values rather than defaults.
                 processZones(snapshot.zones.carryingForward(from: lastZones))
             }
@@ -432,25 +455,65 @@ final class SonosViewModel: ObservableObject {
         selectedStationByRoom[room] = s
     }
 
+    /// Taps add to the room's target volume, which shows at once; a run of taps is sent as one request
+    /// `volumeDebounce` after the last one, then reconciled with one refresh.
     func adjustVolume(room: String, delta: Int) {
-        let newVolume = max(0, min(100, (volume[room] ?? 50) + delta))
-        volume[room] = newVolume // Optimistic update
-        let backend = self.backend
-        Task { [weak self] in
-            if await backend.setVolume(newVolume, room: room) { self?.noteContact() }
+        let base = protectedVolume[room]?.value ?? volume[room] ?? 50
+        let target = max(0, min(100, base + delta))
+        volumeTaps[room, default: 0] += 1
+        let tap = volumeTaps[room]!
+        protectedVolume[room] = Protected(value: target, clearAfterGeneration: .max)
+        volume[room] = target
+
+        pendingVolumeSends[room]?.cancel()
+        pendingVolumeSends[room] = Task { [weak self] in
+            try? await Task.sleep(for: Self.volumeDebounce)
+            guard !Task.isCancelled, let self else { return }
+            // In flight now: a newer tap schedules its own send rather than cancelling this request.
+            self.pendingVolumeSends[room] = nil
+            trace.notice("volume: send \(target) to \(room, privacy: .public)")
+            let accepted = await self.backend.setVolume(target, room: room)
+            if accepted { self.noteContact() }
+            if self.volumeTaps[room] == tap {
+                // Confirmed by the next refresh to start from here; a rejected request shows the truth at once.
+                if accepted {
+                    self.protectedVolume[room]?.clearAfterGeneration = self.refreshGeneration
+                } else {
+                    self.protectedVolume[room] = nil
+                }
+            }
             // Always reconcile: fixed-volume outputs accept the request without changing anything.
-            await self?.refresh()
+            await self.refresh()
         }
     }
 
+    /// Each tap takes effect at once (no debounce), protected from read-backs like volume.
     func toggleMute(room: String) {
-        let mute = !(isMuted[room] ?? false)
-        isMuted[room] = mute // Optimistic update
+        let mute = !(protectedMute[room]?.value ?? isMuted[room] ?? false)
+        muteTaps[room, default: 0] += 1
+        let tap = muteTaps[room]!
+        protectedMute[room] = Protected(value: mute, clearAfterGeneration: .max)
+        isMuted[room] = mute
         let backend = self.backend
         Task { [weak self] in
-            if await backend.setMute(mute, room: room) { self?.noteContact() }
-            await self?.refresh()
+            let accepted = await backend.setMute(mute, room: room)
+            guard let self else { return }
+            if accepted { self.noteContact() }
+            if self.muteTaps[room] == tap {
+                if accepted {
+                    self.protectedMute[room]?.clearAfterGeneration = self.refreshGeneration
+                } else {
+                    self.protectedMute[room] = nil
+                }
+            }
+            await self.refresh()
         }
+    }
+
+    /// Protections confirmed by this refresh: it started after their request completed.
+    private func dropConfirmedProtections(by generation: Int) {
+        protectedVolume = protectedVolume.filter { generation <= $0.value.clearAfterGeneration }
+        protectedMute = protectedMute.filter { generation <= $0.value.clearAfterGeneration }
     }
 
     @discardableResult

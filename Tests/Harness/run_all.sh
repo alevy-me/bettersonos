@@ -30,6 +30,7 @@ build() { local out=$1; shift
           [ -n "$err" ] && { echo "BUILD FAILED $out:\n$err"; failed=1; rm -f $out; } }
 build models        $H/models/main.swift
 build vm            SonosViewModel.swift $H/stub.swift $H/discovery-stub.swift $H/shim.swift $H/vm/main.swift
+build vm-volume     SonosViewModel.swift $H/stub.swift $H/discovery-stub.swift $H/shim.swift $H/vm-volume/main.swift
 build watch         WatchNetworkController.swift WatchDiagnostics.swift $H/stub.swift $H/watch/main.swift
 build watch-local   WatchNetworkController.swift WatchDiagnostics.swift $H/stub.swift $H/watch-local/main.swift
 build watch-dealloc WatchNetworkController.swift WatchDiagnostics.swift $H/stub.swift $H/watch-dealloc/main.swift
@@ -74,6 +75,7 @@ serve hang.py 18899
 serve refuse.py 18898 $W/refuse.log
 serve speaker.py 18900 /dev/null       # players on 18900-18908
 serve grouped.py 18910 /dev/null
+serve grouped.py 18914 $W/volume.log
 serve two-groups.py 18911 /dev/null
 serve two-groups.py 18912 /dev/null
 sleep 1
@@ -88,6 +90,7 @@ run() { local name=$1; shift; echo "== $name"
         print -r -- "$out" | grep -qE "FAIL|MISMATCHED" && failed=1 }
 run "model logic"                   models
 run "iOS view model"                vm 18801
+run "phone volume and mute taps"    vm-volume 18914 $W/volume.log
 run "watch controller"              watch 18802
 run "watch deallocation"            watch-dealloc 18803
 run "only one group playing"        sole-playing 18804 18805

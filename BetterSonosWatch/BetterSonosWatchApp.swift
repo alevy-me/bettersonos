@@ -98,6 +98,7 @@ final class WatchModel: ObservableObject {
         for (id, controller) in controllers where !enabled.contains(id) {
             controller.stop()
             controllers[id] = nil
+            directNetworkIDs.remove(id)
         }
         networkRevision += 1
     }
@@ -132,11 +133,17 @@ final class WatchModel: ObservableObject {
         }.joined(separator: ", ")
     }
 
-    /// Every enabled network. Local (direct) networks use the speaker addresses the phone found,
-    /// synced through iCloud; the watch doesn't browse for speakers itself.
+    /// Every enabled network, with any reaching its speakers directly first (the speakers are here); the
+    /// rest keep their saved order. Sorted for display only. Local (direct) networks use the speaker
+    /// addresses the phone found, synced through iCloud; the watch doesn't browse for speakers itself.
     var enabledConfigs: [NetworkConfig] {
-        store.configs.filter(\.enabled)
+        let enabled = store.configs.filter(\.enabled)
+        let isHere = { (config: NetworkConfig) in self.directNetworkIDs.contains(config.id) }
+        return enabled.filter(isHere) + enabled.filter { !isHere($0) }
     }
+
+    /// Networks whose last read went directly to the speakers, kept from each controller's isDirect.
+    @Published private(set) var directNetworkIDs: Set<UUID> = []
 
     func config(id: UUID) -> NetworkConfig? {
         store.configs.first { $0.id == id }
@@ -150,6 +157,14 @@ final class WatchModel: ObservableObject {
         }
         controllers[config.id]?.stop()
         let controller = WatchNetworkController(config: config)
+        let id = config.id
+        controller.$isDirect
+            .removeDuplicates()
+            .sink { [weak self] direct in
+                guard let self else { return }
+                if direct { self.directNetworkIDs.insert(id) } else { self.directNetworkIDs.remove(id) }
+            }
+            .store(in: &cancellables)
         controllers[config.id] = controller
         if isActive { controller.start() }
         // Presets are needed to restart a stopped stream, so make sure a list exists before play is tapped.

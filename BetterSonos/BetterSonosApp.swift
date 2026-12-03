@@ -53,8 +53,14 @@ struct BetterSonosView: View {
     @State private var showSettings = false
     @State private var configForEditingModal: NetworkConfig? = nil // Used to present NetworkEditModal for add/edit
 
+    /// Enabled networks, with any whose speakers are on this Wi-Fi right now first (discovery found the
+    /// household); the rest keep their saved order. Sorted for display only: the saved order, which syncs to
+    /// other devices, never changes. Discovery's reachable set changes only when it runs (launch, network
+    /// changes, returning to the app unresolved, a confirmed outage), so the list doesn't reorder under you.
     var enabledConfigs: [NetworkConfig] {
-        networkStore.configs.filter { $0.enabled }
+        let enabled = networkStore.configs.filter { $0.enabled }
+        let isHere = { (config: NetworkConfig) in config.householdID.map(discovery.reachableHouseholds.contains) ?? false }
+        return enabled.filter(isHere) + enabled.filter { !isHere($0) }
     }
 
     var body: some View {
@@ -204,6 +210,12 @@ struct NetworkAccordionView: View {
                         .bold()
                         .foregroundColor(.primary)
                     Spacer()
+                    // Before the first reading: the rooms shown (if any) are the last saved layout.
+                    if case .connecting = viewModel.status {
+                        ProgressView()
+                            .controlSize(.small)
+                            .accessibilityLabel("Updating")
+                    }
                     if case .error = viewModel.status {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundColor(.orange)

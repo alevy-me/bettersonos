@@ -34,9 +34,6 @@ public final class HybridPathCache: @unchecked Sendable {
 
     /// While on the server, how often a read re-checks whether the speakers answer directly.
     public var directRecheckInterval: TimeInterval = 60
-    /// When both paths are tried at once and the server answers first, how long to wait for the
-    /// speakers before settling on the server.
-    public var directPreferenceWindow: TimeInterval = 1.5
 
     private struct Entry {
         var path: HybridPath
@@ -116,55 +113,35 @@ public struct HybridBackend: SonosBackend {
         try await snapshot().zones
     }
 
-    /// Asks the speakers and the server at once, preferring the speakers: if the server answers
-    /// first, the speakers get a short window to answer too before the server is chosen.
+    /// Asks the speakers and the server at once and returns whichever answers first, so nothing waits on
+    /// speakers that may not be here. If the server wins and the speakers answer later, the path still
+    /// switches to direct for the next read: the server's answer is shown now, direct takes over quietly.
     private func choose() async throws -> (zones: [Zone], addresses: [String: String]?) {
-        enum Outcome {
-            case direct(Result<(zones: [Zone], addresses: [String: String]), Error>)
-            case server(Result<[Zone], Error>)
-            case windowClosed
-        }
-        let direct = self.direct, server = self.server, window = cache.directPreferenceWindow
-        let outcome: (zones: [Zone], addresses: [String: String]?, path: HybridPath)? = try await withThrowingTaskGroup(of: Outcome.self) { group in
-            group.addTask { .direct(await Result(asyncCatching: { try await direct.snapshot() })) }
-            group.addTask { .server(await Result(asyncCatching: { try await server.zones() })) }
-            var directResult: Result<(zones: [Zone], addresses: [String: String]), Error>?
-            var serverZones: [Zone]?
-            var serverError: Error?
-            for try await next in group {
-                switch next {
-                case .direct(let result):
-                    directResult = result
-                    if case .success(let snapshot) = result {
-                        group.cancelAll()
-                        return (snapshot.zones, snapshot.addresses, .direct)
-                    }
-                    if let serverZones { group.cancelAll(); return (serverZones, nil, .server) }
-                case .server(let result):
-                    switch result {
-                    case .success(let zones):
-                        serverZones = zones
-                        if directResult != nil { group.cancelAll(); return (zones, nil, .server) }
-                        // Give the speakers a moment: at home they usually answer first anyway.
-                        group.addTask {
-                            try? await Task.sleep(for: .seconds(window))
-                            return .windowClosed
-                        }
-                    case .failure(let error):
-                        serverError = error
-                    }
-                case .windowClosed:
-                    if let serverZones { group.cancelAll(); return (serverZones, nil, .server) }
-                }
-                if case .failure? = directResult, serverError != nil { break }
+        let direct = self.direct, server = self.server, cache = self.cache, id = networkID
+        let race = PathRace(cache: cache, networkID: id)
+        let directTask = Task {
+            do {
+                let snapshot = try await direct.snapshot()
+                race.directAnswered((snapshot.zones, snapshot.addresses))
+            } catch {
+                race.failed(direct: error)
             }
-            // Neither answered.
-            if case .failure(let error)? = directResult, DirectBackend.isCancellation(error) { throw error }
-            throw DirectBackend.DirectError.noSpeakerAnswered(reasons: Self.reasons(directResult?.failure) + Self.serverReasons(serverError))
         }
-        guard let outcome else { throw DirectBackend.DirectError.noSpeakerAnswered() }
-        cache.set(outcome.path, for: networkID, checkedDirect: true)
-        return (outcome.zones, outcome.addresses)
+        let serverTask = Task {
+            do {
+                race.serverAnswered((try await server.zones(), nil))
+            } catch {
+                race.failed(server: error)
+            }
+        }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                race.start(continuation)
+            }
+        } onCancel: {
+            directTask.cancel()
+            serverTask.cancel()
+        }
     }
 
     private func serverOrFail(directReasons: [String]) async throws -> (zones: [Zone], addresses: [String: String]?) {
@@ -214,9 +191,74 @@ public struct HybridBackend: SonosBackend {
     @discardableResult public func loadPreset(_ station: Station, coordinator: String) async -> Bool { await active.loadPreset(station, coordinator: coordinator) }
 }
 
-private extension Result {
-    var failure: Failure? {
-        if case .failure(let error) = self { return error }
-        return nil
+/// One first-answer race between the speakers and the server. Resumes its caller once: with the first
+/// answer, or with both failures. Records the path under the same lock, so a late direct answer always
+/// leaves the path on direct and a late server answer never takes it away from direct.
+private final class PathRace: @unchecked Sendable {
+    typealias Answer = (zones: [Zone], addresses: [String: String]?)
+    private let lock = NSLock()
+    private let cache: HybridPathCache
+    private let networkID: UUID
+    private var continuation: CheckedContinuation<Answer, Error>?
+    private var outcome: Result<Answer, Error>?
+    private var directError: Error?
+    private var serverError: Error?
+
+    init(cache: HybridPathCache, networkID: UUID) {
+        self.cache = cache
+        self.networkID = networkID
+    }
+
+    func start(_ continuation: CheckedContinuation<Answer, Error>) {
+        lock.withLock {
+            if let outcome { continuation.resume(with: outcome) } else { self.continuation = continuation }
+        }
+    }
+
+    func directAnswered(_ answer: Answer) {
+        lock.withLock {
+            cache.set(.direct, for: networkID, checkedDirect: true)
+            finish(.success(answer))
+        }
+    }
+
+    func serverAnswered(_ answer: Answer) {
+        lock.withLock {
+            guard outcome == nil else { return } // the speakers already answered
+            cache.set(.server, for: networkID, checkedDirect: true)
+            finish(.success(answer))
+        }
+    }
+
+    func failed(direct error: Error) {
+        lock.withLock { directError = error; finishIfBothFailed() }
+    }
+
+    func failed(server error: Error) {
+        lock.withLock { serverError = error; finishIfBothFailed() }
+    }
+
+    private func finishIfBothFailed() {
+        guard let directError, let serverError else { return }
+        if DirectBackend.isCancellation(directError) || DirectBackend.isCancellation(serverError) {
+            finish(.failure(DirectBackend.DirectError.cancelled))
+            return
+        }
+        let directReasons: [String]
+        if case DirectBackend.DirectError.noSpeakerAnswered(let reasons) = directError {
+            directReasons = reasons
+        } else {
+            directReasons = [DirectBackend.describe(directError)]
+        }
+        // Neither path answered: report it as silence, so the apps' missed-poll counting applies.
+        finish(.failure(DirectBackend.DirectError.noSpeakerAnswered(reasons: directReasons + ["server: \(DirectBackend.describe(serverError))"])))
+    }
+
+    /// Records the first outcome and resumes the caller; later outcomes are ignored. Call with the lock held.
+    private func finish(_ result: Result<Answer, Error>) {
+        guard outcome == nil else { return }
+        outcome = result
+        continuation?.resume(with: result)
+        continuation = nil
     }
 }

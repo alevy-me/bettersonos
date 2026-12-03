@@ -15,10 +15,15 @@ cache.directRecheckInterval = 0.5
 func names(_ zones: [Zone]) -> [String] { zones.map(\.coordinator.roomName).sorted() }
 
 Task {
-    // Both answer: the speakers win.
+    // Both answer: whichever is first is shown at once, and the path ends up direct either way, so the next
+    // read goes to the speakers (with addresses to save).
     let home = HybridBackend(networkID: id, direct: live, server: server, cache: cache)
+    let first = try! await home.snapshot()
+    check(!first.zones.isEmpty, "both answer: the first answer is shown at once")
+    try? await Task.sleep(for: .milliseconds(800))
+    check(home.currentPath == .direct, "and the path settles on direct once the speakers answer")
     let atHome = try! await home.snapshot()
-    check(home.currentPath == .direct && names(atHome.zones).contains("Patio") && atHome.addresses?.isEmpty == false, "both answer: direct, with addresses to save")
+    check(names(atHome.zones).contains("Patio") && atHome.addresses?.isEmpty == false, "the next read is direct, with addresses to save")
     check(await home.setVolume(44, room: "Kitchen"), "a command goes to the speakers")
     check((try? await live.zones())?.first { $0.coordinator.roomName == "Kitchen" }?.coordinator.state.volume == 44, "and the speakers have it")
 
@@ -36,6 +41,7 @@ Task {
     try? await Task.sleep(for: .seconds(0.7))
     let back = HybridBackend(networkID: id, direct: live, server: server, cache: cache)
     _ = try! await back.snapshot()
+    try? await Task.sleep(for: .milliseconds(800))
     check(back.currentPath == .direct, "after the re-check interval, the speakers answer again: back to direct")
 
     // Neither answers: reported as silence, with both reasons, so missed-poll counting applies.
@@ -45,11 +51,11 @@ Task {
         check(reasons.contains { $0.hasPrefix("server:") } && reasons.count >= 2, "both down: no speaker answered, with the server's reason too: \(reasons)")
     } catch { check(false, "wrong error \(error)") }
 
-    // Away from the start: the server answers and is chosen without waiting out the speakers' timeout.
+    // Away from the start: the server answers and is chosen without waiting on the speakers at all.
     let fresh = HybridBackend(networkID: UUID(), direct: dead, server: server, cache: cache)
     let started = Date()
     _ = try! await fresh.snapshot()
-    check(fresh.currentPath == .server && Date().timeIntervalSince(started) < 3, "away: the server is chosen promptly (\(String(format: "%.1f", Date().timeIntervalSince(started)))s)")
+    check(fresh.currentPath == .server && Date().timeIntervalSince(started) < 1, "away: the server's answer is shown promptly (\(String(format: "%.1f", Date().timeIntervalSince(started)))s)")
 
     // A server network with its household, switched to direct control, gets a hybrid backend; switched off, a server one.
     var config = NetworkConfig(id: id, displayName: "Home", baseURL: "http://127.0.0.1:\(serverPort)", enabled: true, showDefaultPresetsForThisNetwork: false)

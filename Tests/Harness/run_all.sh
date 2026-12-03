@@ -45,6 +45,7 @@ build direct        $H/direct/main.swift
 build direct-commands $H/direct-commands/main.swift
 build direct-presets $H/direct-presets/main.swift
 build hybrid        $H/hybrid/main.swift
+build layout-cache  $H/layout-cache/main.swift
 build vm-local      SonosViewModel.swift $H/stub.swift $H/discovery-stub.swift $H/shim.swift $H/vm-local/main.swift
 strip $R/BetterSonos/SonosDiscovery.swift > SonosDiscovery.swift
 strip $R/BetterSonos/DiscoveryCoordinator.swift > DiscoveryCoordinator.swift
@@ -107,6 +108,7 @@ run "Siri, local network"           intents-local 18880 18890
 run "iOS view model, local network" vm-local 18830
 run "discovery triggers"            discovery 18840
 run "hybrid backend"                hybrid 18900 18910
+run "saved layouts"                 layout-cache 18910 18900
 run "merging server and local"      merge 18911 18912
 
 echo

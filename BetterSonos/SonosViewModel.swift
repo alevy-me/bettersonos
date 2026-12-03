@@ -75,6 +75,8 @@ final class SonosViewModel: ObservableObject {
 
     // Status inputs. `status` is derived from these in updateStatus().
     private var hasLoadedZones = false
+    /// The last layout saved for this network (see LayoutCache), to skip saving an unchanged one.
+    private var savedLayout: Data?
     private var refreshError: String?
     private var sseError: String?
 
@@ -137,6 +139,13 @@ final class SonosViewModel: ObservableObject {
         observeAppSettings()
         observeConfig()
         observeAppLifecycle()
+        // Show the network's last reported layout at once, while the first reading is on the way. The status
+        // stays "connecting" (a spinner in the header) until a reading succeeds.
+        if let saved = LayoutCache.load(for: configID) {
+            trace.notice("layout: showing the saved layout (\(saved.count) groups) until the first reading")
+            processZones(saved)
+        }
+
         if !isLocal { startListeningForEvents() }
         startPolling(reason: "launch")
 
@@ -284,6 +293,7 @@ final class SonosViewModel: ObservableObject {
                 dropConfirmedProtections(by: generation)
                 // A speaker that didn't answer keeps its last reported values rather than defaults.
                 processZones(snapshot.zones.carryingForward(from: lastZones))
+                savedLayout = LayoutCache.save(lastZones, for: configID, unlessEqualTo: savedLayout)
             }
             if let addresses = snapshot.addresses { saveLearnedAddresses(addresses) }
             noteContact()

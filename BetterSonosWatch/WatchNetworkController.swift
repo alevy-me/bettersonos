@@ -80,6 +80,9 @@ final class WatchNetworkController: ObservableObject {
 
     @Published private(set) var rooms: [RoomState] = []
     @Published private(set) var loadState: LoadState = .loading
+    /// The last successful read reached the speakers directly (a local network, or a merged one at home).
+    /// The watch has no discovery, so this is how it tells which network is here.
+    @Published private(set) var isDirect = false
     var hasLoaded: Bool {
         switch loadState {
         case .loaded, .stale: return true
@@ -142,7 +145,15 @@ final class WatchNetworkController: ObservableObject {
         self.config = config
         self.syncedAddresses = config.speakerAddresses
         self.presets = Self.loadCachedPresets(for: config.id)
+        // The last reported layout, shown under the loading spinner until the first reading arrives.
+        if let saved = LayoutCache.load(for: config.id) {
+            lastZones = saved
+            publishRooms()
+        }
     }
+
+    /// The last layout saved for this network (see LayoutCache), to skip saving an unchanged one.
+    private var savedLayout: Data?
 
     /// Applies a newer synced copy of this network's config.
     func update(config incoming: NetworkConfig) {
@@ -289,8 +300,11 @@ final class WatchNetworkController: ObservableObject {
             noteContact()
             guard generation > appliedGeneration else { return }
             appliedGeneration = generation
+            let direct = backend is DirectBackend || (backend as? HybridBackend)?.currentPath == .direct
+            if direct != isDirect { isDirect = direct }
             // A speaker that didn't answer keeps its last reported values rather than defaults.
             lastZones = zones.carryingForward(from: lastZones)
+            savedLayout = LayoutCache.save(lastZones, for: configID, unlessEqualTo: savedLayout)
             dropConfirmedOverrides(upTo: generation)
             publishRooms()
             if loadState != .loaded { loadState = .loaded }
